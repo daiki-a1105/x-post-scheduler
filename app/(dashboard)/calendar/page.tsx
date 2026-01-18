@@ -2,13 +2,15 @@
 
 import { Suspense, useState, useMemo } from "react";
 import { useSearchParams } from "next/navigation";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import {
   format,
   parse,
   eachDayOfInterval,
   startOfWeek,
   endOfWeek,
+  addWeeks,
+  subWeeks,
   isSameDay,
   isValid,
   parseISO,
@@ -19,6 +21,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { ChevronLeft, ChevronRight, X, Edit2 } from "lucide-react";
 
 interface ScheduledPost {
   id: string;
@@ -61,6 +64,7 @@ function CalendarContent() {
   const searchParams = useSearchParams();
   const preselectedDraftId = searchParams.get("draftId");
 
+  const [weekStart, setWeekStart] = useState<Date>(() => startOfWeek(new Date(), { locale: ja }));
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const [selectedTime, setSelectedTime] = useState("09:00");
   const [selectedDraftId, setSelectedDraftId] = useState<string | null>(
@@ -68,6 +72,11 @@ function CalendarContent() {
   );
   const [isScheduling, setIsScheduling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // 編集モード用
+  const [editingPost, setEditingPost] = useState<ScheduledPost | null>(null);
+  const [editTime, setEditTime] = useState("");
+  const [editDate, setEditDate] = useState("");
 
   const queryClient = useQueryClient();
   const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -98,17 +107,57 @@ function CalendarContent() {
     },
   });
 
+  // キャンセルミューテーション
+  const cancelMutation = useMutation({
+    mutationFn: async (postId: string) => {
+      const response = await fetch(`/api/scheduled-posts/${postId}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.error || "キャンセルに失敗しました");
+      }
+      return response.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["scheduledPosts"] });
+      queryClient.invalidateQueries({ queryKey: ["drafts"] });
+    },
+  });
+
+  // 再スケジュールミューテーション（時刻変更）
+  const rescheduleMutation = useMutation({
+    mutationFn: async ({ postId, scheduledAt }: { postId: string; scheduledAt: string }) => {
+      // 一度キャンセルして新規作成する代わりに、PATCHで時刻変更を実装
+      // 注: この機能は新しいAPIエンドポイントが必要なので、一旦キャンセル+再作成で代用
+      const response = await fetch(`/api/scheduled-posts/${postId}/reschedule`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scheduledAt }),
+      });
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.error || "時刻変更に失敗しました");
+      }
+      return response.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["scheduledPosts"] });
+      setEditingPost(null);
+    },
+  });
+
   const scheduledPosts = scheduledPostsData?.items ?? [];
   const drafts = draftsData?.items ?? [];
 
-  // selectedDateを基準に週を計算
+  // weekStartを基準に週を計算
   const weekDays = useMemo(
     () =>
       eachDayOfInterval({
-        start: startOfWeek(selectedDate, { locale: ja }),
-        end: endOfWeek(selectedDate, { locale: ja }),
+        start: weekStart,
+        end: endOfWeek(weekStart, { locale: ja }),
       }),
-    [selectedDate]
+    [weekStart]
   );
 
   // 日付ごとに予約投稿をグルーピング（パフォーマンス改善）
@@ -126,6 +175,11 @@ function CalendarContent() {
     return map;
   }, [scheduledPosts]);
 
+  // 週ナビゲーション
+  const goToPreviousWeek = () => setWeekStart(subWeeks(weekStart, 1));
+  const goToNextWeek = () => setWeekStart(addWeeks(weekStart, 1));
+  const goToToday = () => setWeekStart(startOfWeek(new Date(), { locale: ja }));
+
   // 日付入力の検証
   const handleDateChange = (value: string) => {
     if (!value) return;
@@ -141,6 +195,39 @@ function CalendarContent() {
     if (/^([01]?[0-9]|2[0-3]):[0-5][0-9]$/.test(value)) {
       setSelectedTime(value);
     }
+  };
+
+  // 編集モード開始
+  const startEditing = (post: ScheduledPost) => {
+    const date = safeParseDate(post.baseScheduledAt);
+    if (date) {
+      setEditingPost(post);
+      setEditDate(format(date, "yyyy-MM-dd"));
+      setEditTime(format(date, "HH:mm"));
+    }
+  };
+
+  // 編集を保存
+  const saveEdit = async () => {
+    if (!editingPost || !editDate || !editTime) return;
+
+    const localDate = parse(`${editDate} ${editTime}`, "yyyy-MM-dd HH:mm", new Date());
+    if (!isValid(localDate)) {
+      setError("日付・時刻の形式が不正です");
+      return;
+    }
+
+    const utcDate = fromZonedTime(localDate, userTimezone);
+
+    if (utcDate <= new Date()) {
+      setError("予約時刻は現在時刻より後である必要があります");
+      return;
+    }
+
+    rescheduleMutation.mutate({
+      postId: editingPost.id,
+      scheduledAt: utcDate.toISOString(),
+    });
   };
 
   const handleSchedule = async () => {
@@ -243,24 +330,49 @@ function CalendarContent() {
     <div className="p-6">
       <h1 className="text-2xl font-bold mb-6">週カレンダー</h1>
 
+      {/* 週ナビゲーション */}
+      <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" onClick={goToPreviousWeek}>
+            <ChevronLeft className="w-4 h-4" />
+            前週
+          </Button>
+          <Button variant="outline" size="sm" onClick={goToToday}>
+            今週
+          </Button>
+          <Button variant="outline" size="sm" onClick={goToNextWeek}>
+            次週
+            <ChevronRight className="w-4 h-4" />
+          </Button>
+        </div>
+        <div className="text-lg font-medium">
+          {format(weekStart, "yyyy年M月", { locale: ja })}
+        </div>
+      </div>
+
       {/* 週表示 */}
       <div className="grid grid-cols-7 gap-2 mb-6">
         {weekDays.map((day) => {
           const dayKey = format(day, "yyyy-MM-dd");
           const dayPosts = postsByDay.get(dayKey) ?? [];
+          const isToday = isSameDay(day, new Date());
 
           return (
             <div
               key={dayKey}
-              className="border rounded p-2 min-h-[150px] bg-white"
+              className={`border rounded p-2 min-h-[150px] ${
+                isToday ? "bg-blue-50 border-blue-300" : "bg-white"
+              }`}
             >
-              <div className="font-bold text-sm mb-2">
+              <div className={`font-bold text-sm mb-2 ${isToday ? "text-blue-600" : ""}`}>
                 {format(day, "M/d (E)", { locale: ja })}
               </div>
               {dayPosts.map((post) => {
                 const postDate = safeParseDate(post.baseScheduledAt);
+                const canEdit = post.status === "SCHEDULED";
+
                 return (
-                  <Card key={post.id} className="p-2 mb-2 text-xs">
+                  <Card key={post.id} className="p-2 mb-2 text-xs relative group">
                     <div className="font-medium">
                       {safeFormat(postDate, "HH:mm")}
                     </div>
@@ -268,6 +380,27 @@ function CalendarContent() {
                       {post.text.slice(0, 30)}...
                     </p>
                     <div className="mt-1">{getStatusBadge(post.status)}</div>
+
+                    {/* 編集・キャンセルボタン */}
+                    {canEdit && (
+                      <div className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity flex gap-1">
+                        <button
+                          onClick={() => startEditing(post)}
+                          className="p-1 bg-gray-100 rounded hover:bg-gray-200"
+                          title="時刻を変更"
+                        >
+                          <Edit2 className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={() => cancelMutation.mutate(post.id)}
+                          className="p-1 bg-red-100 rounded hover:bg-red-200"
+                          title="キャンセル"
+                          disabled={cancelMutation.isPending}
+                        >
+                          <X className="w-3 h-3 text-red-600" />
+                        </button>
+                      </div>
+                    )}
                   </Card>
                 );
               })}
@@ -275,6 +408,55 @@ function CalendarContent() {
           );
         })}
       </div>
+
+      {/* 編集モーダル */}
+      {editingPost && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <Card className="p-6 w-96">
+            <h3 className="text-lg font-bold mb-4">予約時刻を変更</h3>
+            <p className="text-sm text-gray-600 mb-4 truncate">
+              {editingPost.text}
+            </p>
+
+            <div className="grid grid-cols-2 gap-4 mb-4">
+              <div>
+                <label className="text-sm font-medium">日付</label>
+                <Input
+                  type="date"
+                  value={editDate}
+                  onChange={(e) => setEditDate(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="text-sm font-medium">時刻</label>
+                <Input
+                  type="time"
+                  value={editTime}
+                  onChange={(e) => setEditTime(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {rescheduleMutation.isError && (
+              <p className="text-sm text-red-600 mb-4">
+                {rescheduleMutation.error?.message}
+              </p>
+            )}
+
+            <div className="flex gap-2 justify-end">
+              <Button variant="outline" onClick={() => setEditingPost(null)}>
+                キャンセル
+              </Button>
+              <Button
+                onClick={saveEdit}
+                disabled={rescheduleMutation.isPending}
+              >
+                {rescheduleMutation.isPending ? "保存中..." : "保存"}
+              </Button>
+            </div>
+          </Card>
+        </div>
+      )}
 
       {/* 予約フォーム */}
       <Card className="p-6">

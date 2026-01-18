@@ -52,11 +52,22 @@ model Account {
   // X固有情報
   username          String? // @username
 
+  // トークン状態管理（再認可が必要な場合のフラグ）
+  tokenStatus       TokenStatus @default(VALID)
+  tokenStatusUpdatedAt DateTime? @db.Timestamptz(3)
+  lastTokenError    String?    @db.Text
+
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([provider, providerAccountId])
   @@index([userId])
   @@map("accounts")
+}
+
+enum TokenStatus {
+  VALID           // トークンは有効
+  REFRESH_FAILED  // リフレッシュ失敗（再認可が必要）
+  REVOKED         // ユーザーが権限を取り消し
 }
 
 model Session {
@@ -107,12 +118,13 @@ model Draft {
 
   text            String   @db.Text
   status          DraftStatus @default(DRAFT)
-  scheduledPostId String?  // SCHEDULED状態の場合の参照先（P1: 外部キー制約追加を検討）
+  scheduledPostId String?  // SCHEDULED状態の場合の参照先
 
   createdAt       DateTime @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime @updatedAt @db.Timestamptz(3)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  scheduledPost ScheduledPost? @relation(fields: [scheduledPostId], references: [id], onDelete: SetNull)
 
   @@index([userId, status])
   @@index([updatedAt])
@@ -147,9 +159,7 @@ model ScheduledPost {
   status            PostStatus @default(SCHEDULED)
 
   // 公開結果
-  // ⚠️ publishedTweetIdの一意性: マイグレーションで以下を追加すること
-  // CREATE UNIQUE INDEX scheduled_posts_published_tweet_id_key
-  // ON scheduled_posts(published_tweet_id) WHERE published_tweet_id IS NOT NULL;
+  // ⚠️ publishedTweetIdの一意性: カスタムマイグレーションで部分ユニークインデックス追加済み
   publishedTweetId  String?
   publishedAt       DateTime? @db.Timestamptz(3)
 
@@ -164,6 +174,7 @@ model ScheduledPost {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
   metrics MetricsSnapshot[]
   jobRuns JobRun[]
+  drafts Draft[]
 
   postSentMarker PostSentMarker?
 
@@ -262,4 +273,21 @@ enum JobResult {
 enum ErrorType {
   PERMANENT  // 恒久的エラー（リトライ不要）
   TEMPORARY  // 一時的エラー（リトライ可能）
+}
+
+// ========================================
+// アラート状態管理（Monitoring）
+// ========================================
+
+model AlertState {
+  id            String    @id @default(cuid())
+  alertType     String    @unique // "FAILURE_RATE", "RATE_LIMIT_429", "QUEUE_BACKLOG", "MISSED_POST"
+  lastTriggered DateTime? @db.Timestamptz(3)
+  cooldownUntil DateTime? @db.Timestamptz(3)
+  currentValue  Float?    // 現在の値（失敗率、429件数など）
+  threshold     Float     // 閾値
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@map("alert_states")
 }

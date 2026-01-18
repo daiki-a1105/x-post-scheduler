@@ -2,11 +2,15 @@ import { inngest } from "../client";
 import { prisma } from "@/lib/prisma";
 import { refreshXAccessToken } from "@/lib/auth";
 import { decryptToken } from "@/lib/crypto";
+import { createXApiClient, XApiError } from "@/lib/x-api/client";
+import { logger } from "@/lib/logger";
 
 export const publishScheduledPost = inngest.createFunction(
   {
     id: "publish-scheduled-post",
     retries: 3,
+    // イベント冪等性: 同じscheduledPostIdのイベントは1回だけ処理
+    idempotency: "event.data.scheduledPostId",
     concurrency: {
       limit: 1,
       key: "event.data.scheduledPostId",
@@ -213,63 +217,117 @@ export const publishScheduledPost = inngest.createFunction(
         throw err;
       }
 
-      return { accessToken: decryptToken(account.access_token) };
+      return {
+        accessToken: decryptToken(account.access_token),
+        providerAccountId: account.providerAccountId, // X user ID
+      };
     });
 
-    // Step 6: X APIで投稿（30秒タイムアウト）
-    const result = await step.run("post-to-x", async () => {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 30000);
+    // Step 5.5: 事前重複チェック（タイムアウト後のリトライ対策）
+    // 直近5分以内に同じテキストのツイートが投稿されていないか確認
+    const duplicateCheck = await step.run("check-duplicate-tweet", async () => {
+      const client = createXApiClient(tokens.accessToken, {
+        timeout: 10000,
+        maxRetries: 1,
+      });
 
-      let response: Response;
-      try {
-        response = await fetch("https://api.x.com/2/tweets", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${tokens.accessToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ text: post.text }),
-          signal: controller.signal,
+      const duplicate = await client.findDuplicateTweet(
+        tokens.providerAccountId,
+        post.text,
+        5 // 5分以内
+      );
+
+      if (duplicate) {
+        logger.info("Duplicate tweet found, skipping post", {
+          scheduledPostId,
+          existingTweetId: duplicate.tweetId,
         });
-      } catch (e: unknown) {
-        clearTimeout(timeoutId);
-        if (e instanceof Error && e.name === "AbortError") {
-          // タイムアウト → 一時エラーとしてリトライ
-          throw new Error("X API request timed out after 30 seconds");
-        }
-        throw e;
-      } finally {
-        clearTimeout(timeoutId);
+        return { found: true, tweetId: duplicate.tweetId };
       }
 
-      if (!response.ok) {
-        const status = response.status;
-        let errorBody: string;
-        try {
-          const errorJson = await response.json();
-          errorBody = JSON.stringify(errorJson);
-        } catch {
-          errorBody = await response.text();
+      return { found: false };
+    });
+
+    // 重複が見つかった場合は既存のツイートIDを使用
+    if (duplicateCheck.found && "tweetId" in duplicateCheck) {
+      // マーカーを更新して完了状態にする
+      await step.run("save-duplicate-tweet-id", async () => {
+        await prisma.postSentMarker.update({
+          where: { scheduledPostId },
+          data: {
+            tweetId: duplicateCheck.tweetId,
+            status: "COMPLETED",
+          },
+        });
+      });
+
+      // 成功処理へスキップ
+      await step.run("update-post-success-duplicate", async () => {
+        await prisma.$transaction([
+          prisma.scheduledPost.update({
+            where: { id: scheduledPostId },
+            data: {
+              status: "PUBLISHED",
+              publishedTweetId: duplicateCheck.tweetId,
+              publishedAt: new Date(),
+            },
+          }),
+          prisma.jobRun.create({
+            data: {
+              scheduledPostId,
+              result: "SUCCESS",
+              errorType: null,
+              httpStatus: 200,
+              retryCount: 0,
+            },
+          }),
+        ]);
+      });
+
+      return { success: true, tweetId: duplicateCheck.tweetId, deduped: true };
+    }
+
+    // Step 6: X APIで投稿（レート制御＋指数バックオフ対応）
+    const result = await step.run("post-to-x", async () => {
+      const client = createXApiClient(tokens.accessToken, {
+        timeout: 30000,
+        maxRetries: 3,      // クライアント内で3回リトライ
+        baseDelayMs: 1000,  // 初回1秒
+        maxDelayMs: 60000,  // 最大60秒
+      });
+
+      logger.job.start("post-to-x", scheduledPostId, { textLength: post.text.length });
+
+      try {
+        const response = await client.postTweet({ text: post.text });
+
+        logger.job.success("post-to-x", scheduledPostId, {
+          tweetId: response.data.data.id,
+          rateLimitRemaining: response.rateLimit?.remaining,
+        });
+
+        return response.data;
+      } catch (error) {
+        if (error instanceof Error && "type" in error) {
+          const xApiError = error as XApiError;
+
+          logger.job.failed("post-to-x", scheduledPostId, error, {
+            errorType: xApiError.type,
+            httpStatus: xApiError.httpStatus,
+          });
+
+          // リトライ不可エラーをInngestに伝播（NonRetriableError）
+          if (!xApiError.retryable) {
+            const err = new Error(xApiError.message) as Error & { name: string; httpStatus?: number };
+            err.name = "NonRetriableError";
+            err.httpStatus = xApiError.httpStatus;
+            throw err;
+          }
         }
 
-        if ([400, 401, 403, 422].includes(status)) {
-          const err = new Error(
-            `X API Permanent Error (${status}): ${errorBody}`
-          ) as Error & { name: string; httpStatus: number };
-          err.name = "NonRetriableError";
-          err.httpStatus = status;
-          throw err;
-        }
-
-        const err = new Error(
-          `X API Temporary Error (${status}): ${errorBody}`
-        ) as Error & { httpStatus: number };
-        err.httpStatus = status;
-        throw err;
+        // リトライ可能エラーはそのまま再スロー
+        throw error;
       }
-
-      return await response.json();
     });
 
     // Step 7: tweetIdを即座に保存（補償処理の基盤）
@@ -307,16 +365,26 @@ export const publishScheduledPost = inngest.createFunction(
       ]);
     });
 
-    // Step 9: メトリクス収集ジョブをスケジュール（失敗しても公開処理は成功扱い）
+    // Step 9: メトリクス収集ジョブをスケジュール（1h, 24h, 7d）
+    // 失敗しても公開処理は成功扱い
     try {
-      await step.sendEvent("schedule-metrics-collection", {
-        name: "post/metrics-collect",
-        data: {
-          scheduledPostId,
-          tweetId: result.data.id,
-        },
-        ts: Date.now() + 1000 * 60 * 60, // 1時間後
-      });
+      const metricsSchedules = [
+        { delay: 1000 * 60 * 60, label: "1h" },           // 1時間後
+        { delay: 1000 * 60 * 60 * 24, label: "24h" },     // 24時間後
+        { delay: 1000 * 60 * 60 * 24 * 7, label: "7d" },  // 7日後
+      ];
+
+      for (const schedule of metricsSchedules) {
+        await step.sendEvent(`schedule-metrics-${schedule.label}`, {
+          name: "post/metrics-collect",
+          data: {
+            scheduledPostId,
+            tweetId: result.data.id,
+            collectAt: schedule.label,
+          },
+          ts: Date.now() + schedule.delay,
+        });
+      }
     } catch (error) {
       console.error("Failed to schedule metrics collection:", error);
       // メトリクス予約失敗は非致命的 - 公開は成功しているので続行

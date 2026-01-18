@@ -27,6 +27,9 @@ const scheduledPostSelect = {
   plannedPublishAt: true,
   publishedAt: true,
   publishedTweetId: true,
+  lastErrorCode: true,
+  lastErrorMessage: true,
+  retryCount: true,
   createdAt: true,
   updatedAt: true,
 } as const;
@@ -72,8 +75,12 @@ export async function GET(req: NextRequest) {
     select: {
       ...scheduledPostSelect,
       metrics: {
-        orderBy: { collectedAt: "desc" },
-        take: 1,
+        orderBy: { collectedAt: "asc" },
+        select: {
+          id: true,
+          collectedAt: true,
+          publicMetrics: true,
+        },
       },
     },
     orderBy: { plannedPublishAt: "asc" },

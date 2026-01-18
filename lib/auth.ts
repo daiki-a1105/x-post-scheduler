@@ -7,6 +7,7 @@ import type { AdapterAccount } from "next-auth/adapters";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { encryptToken, decryptToken } from "@/lib/crypto";
+import { logger } from "@/lib/logger";
 
 // 環境変数の必須チェック（ランタイムのみ、ビルド時はスキップ）
 function validateEnvVars() {
@@ -25,9 +26,16 @@ const tokenResponseSchema = z.object({
   refresh_token: z.string().optional(),
 });
 
-// 暗号化トークンのパターン（iv:authTag:ciphertext形式）
-// IV: 12bytes(24hex) または 16bytes(32hex) を許容（後方互換性）
-const ENCRYPTED_TOKEN_PATTERN = /^[0-9a-f]{24,32}:[0-9a-f]{32}:[0-9a-f]+$/i;
+// 暗号化トークンのパターン
+// 新形式: v1:keyId:iv:authTag:ciphertext（鍵ローテーション対応）
+// 旧形式: iv:authTag:ciphertext（後方互換性）
+// IV: 12bytes(24hex)、AuthTag: 16bytes(32hex)
+const ENCRYPTED_TOKEN_PATTERN_V1 = /^v1:[a-zA-Z0-9_-]+:[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]+$/i;
+const ENCRYPTED_TOKEN_PATTERN_LEGACY = /^[0-9a-f]{24,32}:[0-9a-f]{32}:[0-9a-f]+$/i;
+const ENCRYPTED_TOKEN_PATTERN = new RegExp(
+  `(${ENCRYPTED_TOKEN_PATTERN_V1.source})|(${ENCRYPTED_TOKEN_PATTERN_LEGACY.source})`,
+  "i"
+);
 
 type EncryptableAccountTokens = {
   access_token?: string | null;
@@ -155,7 +163,10 @@ export async function refreshXAccessToken(account: {
   // 環境変数チェック
   validateEnvVars();
 
+  logger.auth.tokenRefresh(account.id, false); // 開始ログ
+
   if (!account.refresh_token) {
+    await markTokenAsInvalid(account.id, "No refresh token available");
     const err = new Error("No refresh token available") as Error & { name: string };
     err.name = "NonRetriableError";
     throw err;
@@ -164,6 +175,7 @@ export async function refreshXAccessToken(account: {
   // 暗号化トークンの復号
   const decryptedRefreshToken = decryptTokenSafe(account.refresh_token);
   if (!decryptedRefreshToken) {
+    await markTokenAsInvalid(account.id, "Failed to decrypt refresh token");
     const err = new Error("Failed to decrypt refresh token. Re-authentication required.") as Error & { name: string };
     err.name = "NonRetriableError";
     throw err;
@@ -194,13 +206,23 @@ export async function refreshXAccessToken(account: {
 
   // HTTPエラーハンドリング（429/5xxはリトライ可能）
   if (!response.ok) {
+    const errorMessage = `Token refresh failed with status ${response.status}`;
+    logger.error("Token refresh failed", {
+      accountId: account.id,
+      httpStatus: response.status,
+      response: JSON.stringify(tokenResponse).substring(0, 200),
+    });
+
     const err = new Error("Failed to refresh token") as Error & { httpStatus?: number; name: string };
     err.httpStatus = response.status;
+
     if (response.status === 429 || response.status >= 500) {
-      // リトライ可能なエラー
+      // リトライ可能なエラー（トークン状態は更新しない）
       throw err;
     }
-    // 400/401/403などは恒久的エラー
+
+    // 400/401/403などは恒久的エラー → トークン状態を更新
+    await markTokenAsInvalid(account.id, errorMessage);
     err.name = "NonRetriableError";
     throw err;
   }
@@ -208,6 +230,7 @@ export async function refreshXAccessToken(account: {
   // トークンレスポンスのスキーマ検証
   const parsedTokens = tokenResponseSchema.safeParse(tokenResponse);
   if (!parsedTokens.success) {
+    await markTokenAsInvalid(account.id, "Invalid token response format");
     const err = new Error("Invalid token response") as Error & { name: string; issues?: z.ZodIssue[] };
     err.name = "NonRetriableError";
     err.issues = parsedTokens.error.issues;
@@ -228,11 +251,15 @@ export async function refreshXAccessToken(account: {
         ? encryptToken(tokens.refresh_token)
         : account.refresh_token,
       expires_at: Math.floor(Date.now() / 1000) + tokens.expires_in,
+      // トークン状態をVALIDにリセット
+      tokenStatus: "VALID",
+      tokenStatusUpdatedAt: new Date(),
+      lastTokenError: null,
     },
   });
 
   if (updated.count === 0) {
-    console.warn("Token was already refreshed by another process");
+    logger.warn("Token was already refreshed by another process", { accountId: account.id });
     // 最新のトークンを再取得
     const latestAccount = await prisma.account.findUnique({
       where: { id: account.id },
@@ -245,5 +272,74 @@ export async function refreshXAccessToken(account: {
     return tokens.access_token;
   }
 
+  logger.auth.tokenRefresh(account.id, true); // 成功ログ
   return tokens.access_token;
+}
+
+// トークンを無効状態にマーク
+async function markTokenAsInvalid(accountId: string, errorMessage: string) {
+  logger.error("Marking token as invalid", { accountId, error: errorMessage });
+
+  try {
+    await prisma.account.update({
+      where: { id: accountId },
+      data: {
+        tokenStatus: "REFRESH_FAILED",
+        tokenStatusUpdatedAt: new Date(),
+        lastTokenError: errorMessage.substring(0, 500),
+      },
+    });
+  } catch (e) {
+    logger.error("Failed to update token status", {
+      accountId,
+      error: e instanceof Error ? e.message : "Unknown",
+    });
+  }
+}
+
+// ユーザーのトークン状態を取得
+export async function getTokenStatus(userId: string) {
+  const account = await prisma.account.findFirst({
+    where: {
+      userId,
+      provider: "twitter",
+    },
+    select: {
+      id: true,
+      tokenStatus: true,
+      tokenStatusUpdatedAt: true,
+      lastTokenError: true,
+      expires_at: true,
+    },
+  });
+
+  if (!account) {
+    return { status: "NOT_CONNECTED" as const, needsReauth: true };
+  }
+
+  const isExpired = account.expires_at
+    ? account.expires_at < Math.floor(Date.now() / 1000)
+    : false;
+
+  return {
+    status: account.tokenStatus,
+    needsReauth: account.tokenStatus !== "VALID",
+    isExpired,
+    lastError: account.lastTokenError,
+    statusUpdatedAt: account.tokenStatusUpdatedAt,
+  };
+}
+
+// 再認証後にトークン状態をリセット
+export async function resetTokenStatus(accountId: string) {
+  logger.info("Resetting token status after re-authentication", { accountId });
+
+  await prisma.account.update({
+    where: { id: accountId },
+    data: {
+      tokenStatus: "VALID",
+      tokenStatusUpdatedAt: new Date(),
+      lastTokenError: null,
+    },
+  });
 }
