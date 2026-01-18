@@ -118,7 +118,7 @@ model Draft {
 
   text            String   @db.Text
   status          DraftStatus @default(DRAFT)
-  scheduledPostId String?  // SCHEDULED状態の場合の参照先
+  scheduledPostId String?  @unique // SCHEDULED状態の場合の参照先（1予約投稿につき1下書き）
 
   createdAt       DateTime @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime @updatedAt @db.Timestamptz(3)
@@ -128,7 +128,6 @@ model Draft {
 
   @@index([userId, status])
   @@index([updatedAt])
-  @@index([scheduledPostId]) // 予約済み下書きの検索
   @@map("drafts")
 }
 
@@ -174,7 +173,7 @@ model ScheduledPost {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
   metrics MetricsSnapshot[]
   jobRuns JobRun[]
-  drafts Draft[]
+  draft Draft?  // 1予約投稿につき最大1下書き（1:1関係）
 
   postSentMarker PostSentMarker?
 
