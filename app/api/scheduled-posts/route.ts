@@ -57,6 +57,8 @@ export async function GET(req: NextRequest) {
   const statusParam = searchParams.get("status");
   const cursor = searchParams.get("cursor");
   const limitParam = searchParams.get("limit");
+  const startDateParam = searchParams.get("startDate");
+  const endDateParam = searchParams.get("endDate");
   const limit = Math.min(
     Math.max(1, parseInt(limitParam ?? String(DEFAULT_LIMIT), 10) || DEFAULT_LIMIT),
     MAX_LIMIT
@@ -67,10 +69,29 @@ export async function GET(req: NextRequest) {
     ? (statusParam as typeof validStatuses[number])
     : null;
 
+  // 日付フィルタの検証
+  const startDate = startDateParam ? new Date(startDateParam) : null;
+  const endDate = endDateParam ? new Date(endDateParam) : null;
+
+  // 無効な日付はnullとして扱う
+  const validStartDate = startDate && !isNaN(startDate.getTime()) ? startDate : null;
+  const validEndDate = endDate && !isNaN(endDate.getTime()) ? endDate : null;
+
+  // endDateは日の終わりまでを含める
+  if (validEndDate) {
+    validEndDate.setHours(23, 59, 59, 999);
+  }
+
   const scheduledPosts = await prisma.scheduledPost.findMany({
     where: {
       userId: session.user.id,
       ...(status ? { status } : {}),
+      ...(validStartDate || validEndDate ? {
+        plannedPublishAt: {
+          ...(validStartDate ? { gte: validStartDate } : {}),
+          ...(validEndDate ? { lte: validEndDate } : {}),
+        },
+      } : {}),
     },
     select: {
       ...scheduledPostSelect,

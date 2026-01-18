@@ -12,8 +12,17 @@ const rescheduleSchema = z.object({
     .refine(
       (date) => new Date(date) > new Date(),
       { message: "予約日時は現在時刻より後である必要があります" }
-    ),
-});
+    )
+    .optional(),
+  text: z
+    .string()
+    .min(1, { message: "投稿内容は1文字以上必要です" })
+    .max(280, { message: "投稿内容は280文字以内にしてください" })
+    .optional(),
+}).refine(
+  (data) => data.scheduledAt !== undefined || data.text !== undefined,
+  { message: "scheduledAt または text のいずれかが必要です" }
+);
 
 // 予約時刻の変更（再スケジュール）
 export async function PATCH(
@@ -40,11 +49,27 @@ export async function PATCH(
     return NextResponse.json({ error: validation.error.errors }, { status: 400 });
   }
 
-  const { scheduledAt } = validation.data;
-  const newScheduledAt = new Date(scheduledAt);
+  const { scheduledAt, text } = validation.data;
+  const newScheduledAt = scheduledAt ? new Date(scheduledAt) : undefined;
 
   try {
     const result = await prisma.$transaction(async (tx: PrismaTransactionClient) => {
+      // 更新データの構築
+      const updateData: {
+        baseScheduledAt?: Date;
+        plannedPublishAt?: Date;
+        text?: string;
+      } = {};
+
+      if (newScheduledAt) {
+        updateData.baseScheduledAt = newScheduledAt;
+        updateData.plannedPublishAt = newScheduledAt;
+      }
+
+      if (text) {
+        updateData.text = text;
+      }
+
       // 条件付き更新: 所有者チェック + SCHEDULED状態チェック
       const updateResult = await tx.scheduledPost.updateMany({
         where: {
@@ -52,10 +77,7 @@ export async function PATCH(
           userId: session.user.id,
           status: "SCHEDULED",
         },
-        data: {
-          baseScheduledAt: newScheduledAt,
-          plannedPublishAt: newScheduledAt,
-        },
+        data: updateData,
       });
 
       if (updateResult.count === 0) {
@@ -95,7 +117,8 @@ export async function PATCH(
     // Inngestに新しいスケジュールを通知
     // 注: Inngestは sleep.until で待機するため、時刻変更を反映するには
     // 新しいイベントを送信してジョブを再作成する必要がある
-    if (post) {
+    // テキストのみの変更の場合は、ジョブ実行時にDBから最新を取得するため再スケジュール不要
+    if (post && newScheduledAt) {
       await inngest.send({
         name: "post/rescheduled",
         data: {

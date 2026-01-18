@@ -60,6 +60,8 @@ function safeFormat(date: Date | null, formatStr: string, fallback = "-"): strin
   return format(date, formatStr, { locale: ja });
 }
 
+type StatusFilter = "ALL" | "SCHEDULED" | "PUBLISHED" | "FAILED";
+
 function CalendarContent() {
   const searchParams = useSearchParams();
   const preselectedDraftId = searchParams.get("draftId");
@@ -73,10 +75,15 @@ function CalendarContent() {
   const [isScheduling, setIsScheduling] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // フィルタ用
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [jumpToDate, setJumpToDate] = useState("");
+
   // 編集モード用
   const [editingPost, setEditingPost] = useState<ScheduledPost | null>(null);
   const [editTime, setEditTime] = useState("");
   const [editDate, setEditDate] = useState("");
+  const [editText, setEditText] = useState("");
 
   const queryClient = useQueryClient();
   const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -125,19 +132,28 @@ function CalendarContent() {
     },
   });
 
-  // 再スケジュールミューテーション（時刻変更）
+  // 再スケジュールミューテーション（時刻変更・テキスト編集）
   const rescheduleMutation = useMutation({
-    mutationFn: async ({ postId, scheduledAt }: { postId: string; scheduledAt: string }) => {
-      // 一度キャンセルして新規作成する代わりに、PATCHで時刻変更を実装
-      // 注: この機能は新しいAPIエンドポイントが必要なので、一旦キャンセル+再作成で代用
+    mutationFn: async ({
+      postId,
+      scheduledAt,
+      text,
+    }: {
+      postId: string;
+      scheduledAt?: string;
+      text?: string;
+    }) => {
       const response = await fetch(`/api/scheduled-posts/${postId}/reschedule`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scheduledAt }),
+        body: JSON.stringify({
+          ...(scheduledAt && { scheduledAt }),
+          ...(text && { text }),
+        }),
       });
       if (!response.ok) {
         const error = await response.json();
-        throw new Error(error.error || "時刻変更に失敗しました");
+        throw new Error(error.error || "更新に失敗しました");
       }
       return response.json();
     },
@@ -163,7 +179,11 @@ function CalendarContent() {
   // 日付ごとに予約投稿をグルーピング（パフォーマンス改善）
   const postsByDay = useMemo(() => {
     const map = new Map<string, ScheduledPost[]>();
-    for (const post of scheduledPosts) {
+    const filteredPosts = statusFilter === "ALL"
+      ? scheduledPosts
+      : scheduledPosts.filter((p) => p.status === statusFilter);
+
+    for (const post of filteredPosts) {
       const date = safeParseDate(post.baseScheduledAt);
       if (date) {
         const key = format(date, "yyyy-MM-dd");
@@ -173,12 +193,22 @@ function CalendarContent() {
       }
     }
     return map;
-  }, [scheduledPosts]);
+  }, [scheduledPosts, statusFilter]);
 
   // 週ナビゲーション
   const goToPreviousWeek = () => setWeekStart(subWeeks(weekStart, 1));
   const goToNextWeek = () => setWeekStart(addWeeks(weekStart, 1));
   const goToToday = () => setWeekStart(startOfWeek(new Date(), { locale: ja }));
+
+  // 日付ジャンプ
+  const handleJumpToDate = () => {
+    if (!jumpToDate) return;
+    const date = new Date(jumpToDate + "T00:00:00");
+    if (isValid(date)) {
+      setWeekStart(startOfWeek(date, { locale: ja }));
+      setJumpToDate("");
+    }
+  };
 
   // 日付入力の検証
   const handleDateChange = (value: string) => {
@@ -204,12 +234,23 @@ function CalendarContent() {
       setEditingPost(post);
       setEditDate(format(date, "yyyy-MM-dd"));
       setEditTime(format(date, "HH:mm"));
+      setEditText(post.text);
     }
   };
 
   // 編集を保存
   const saveEdit = async () => {
     if (!editingPost || !editDate || !editTime) return;
+
+    // テキストのバリデーション
+    if (!editText.trim()) {
+      setError("投稿内容を入力してください");
+      return;
+    }
+    if (editText.length > 280) {
+      setError("投稿内容は280文字以内にしてください");
+      return;
+    }
 
     const localDate = parse(`${editDate} ${editTime}`, "yyyy-MM-dd HH:mm", new Date());
     if (!isValid(localDate)) {
@@ -224,9 +265,21 @@ function CalendarContent() {
       return;
     }
 
+    // 変更があるかチェック
+    const originalDate = safeParseDate(editingPost.baseScheduledAt);
+    const originalUtc = originalDate ? fromZonedTime(originalDate, userTimezone) : null;
+    const timeChanged = !originalUtc || utcDate.getTime() !== originalUtc.getTime();
+    const textChanged = editText !== editingPost.text;
+
+    if (!timeChanged && !textChanged) {
+      setEditingPost(null);
+      return;
+    }
+
     rescheduleMutation.mutate({
       postId: editingPost.id,
-      scheduledAt: utcDate.toISOString(),
+      ...(timeChanged && { scheduledAt: utcDate.toISOString() }),
+      ...(textChanged && { text: editText }),
     });
   };
 
@@ -330,8 +383,9 @@ function CalendarContent() {
     <div className="p-6">
       <h1 className="text-2xl font-bold mb-6">週カレンダー</h1>
 
-      {/* 週ナビゲーション */}
-      <div className="flex items-center justify-between mb-4">
+      {/* フィルタ・ナビゲーション */}
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
+        {/* 週ナビゲーション */}
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={goToPreviousWeek}>
             <ChevronLeft className="w-4 h-4" />
@@ -345,8 +399,44 @@ function CalendarContent() {
             <ChevronRight className="w-4 h-4" />
           </Button>
         </div>
+
+        {/* 日付ジャンプ */}
+        <div className="flex items-center gap-2">
+          <Input
+            type="date"
+            value={jumpToDate}
+            onChange={(e) => setJumpToDate(e.target.value)}
+            className="w-40"
+          />
+          <Button variant="outline" size="sm" onClick={handleJumpToDate} disabled={!jumpToDate}>
+            移動
+          </Button>
+        </div>
+
         <div className="text-lg font-medium">
           {format(weekStart, "yyyy年M月", { locale: ja })}
+        </div>
+      </div>
+
+      {/* ステータスフィルタ */}
+      <div className="flex items-center gap-2 mb-4">
+        <span className="text-sm text-gray-600">表示:</span>
+        <div className="flex gap-1">
+          {([
+            { value: "ALL", label: "すべて" },
+            { value: "SCHEDULED", label: "予約済み" },
+            { value: "PUBLISHED", label: "公開済み" },
+            { value: "FAILED", label: "失敗" },
+          ] as const).map((option) => (
+            <Button
+              key={option.value}
+              variant={statusFilter === option.value ? "default" : "outline"}
+              size="sm"
+              onClick={() => setStatusFilter(option.value)}
+            >
+              {option.label}
+            </Button>
+          ))}
         </div>
       </div>
 
@@ -412,15 +502,30 @@ function CalendarContent() {
       {/* 編集モーダル */}
       {editingPost && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <Card className="p-6 w-96">
-            <h3 className="text-lg font-bold mb-4">予約時刻を変更</h3>
-            <p className="text-sm text-gray-600 mb-4 truncate">
-              {editingPost.text}
-            </p>
+          <Card className="p-6 w-[480px] max-h-[90vh] overflow-y-auto">
+            <h3 className="text-lg font-bold mb-4">投稿を編集</h3>
 
+            {/* テキスト編集 */}
+            <div className="mb-4">
+              <label className="text-sm font-medium block mb-1">投稿内容</label>
+              <textarea
+                value={editText}
+                onChange={(e) => setEditText(e.target.value)}
+                className="w-full border border-gray-300 rounded p-2 resize-none"
+                rows={4}
+                maxLength={280}
+              />
+              <div className="flex justify-end mt-1">
+                <span className={`text-xs ${editText.length > 260 ? "text-orange-500" : "text-gray-500"} ${editText.length > 280 ? "text-red-600 font-bold" : ""}`}>
+                  {editText.length}/280
+                </span>
+              </div>
+            </div>
+
+            {/* 日付・時刻 */}
             <div className="grid grid-cols-2 gap-4 mb-4">
               <div>
-                <label className="text-sm font-medium">日付</label>
+                <label className="text-sm font-medium block mb-1">日付</label>
                 <Input
                   type="date"
                   value={editDate}
@@ -428,7 +533,7 @@ function CalendarContent() {
                 />
               </div>
               <div>
-                <label className="text-sm font-medium">時刻</label>
+                <label className="text-sm font-medium block mb-1">時刻</label>
                 <Input
                   type="time"
                   value={editTime}
@@ -437,14 +542,18 @@ function CalendarContent() {
               </div>
             </div>
 
-            {rescheduleMutation.isError && (
+            <p className="text-xs text-gray-500 mb-4">
+              タイムゾーン: {userTimezone}
+            </p>
+
+            {(rescheduleMutation.isError || error) && (
               <p className="text-sm text-red-600 mb-4">
-                {rescheduleMutation.error?.message}
+                {rescheduleMutation.error?.message || error}
               </p>
             )}
 
             <div className="flex gap-2 justify-end">
-              <Button variant="outline" onClick={() => setEditingPost(null)}>
+              <Button variant="outline" onClick={() => { setEditingPost(null); setError(null); }}>
                 キャンセル
               </Button>
               <Button
