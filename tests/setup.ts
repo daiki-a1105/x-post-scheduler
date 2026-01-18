@@ -28,6 +28,7 @@ vi.mock("@/lib/prisma", () => ({
       updateMany: vi.fn(),
       delete: vi.fn(),
       groupBy: vi.fn(),
+      count: vi.fn(),
     },
     userConsent: {
       findUnique: vi.fn(),
