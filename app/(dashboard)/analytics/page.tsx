@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { RefreshCw, FileText, AlertTriangle, TrendingUp, ChevronDown, ChevronUp, History } from "lucide-react";
 import { JobRunHistory } from "@/components/job-run-history";
+import { AnalyticsSummary } from "@/components/analytics-summary";
 
 interface PublicMetrics {
   like_count: number;
@@ -77,10 +78,13 @@ function calculateChange(current: number, previous: number | undefined): { diff:
   return { diff, percent };
 }
 
+type PeriodOption = 7 | 30 | 90;
+
 export default function AnalyticsPage() {
   const [activeTab, setActiveTab] = useState<"published" | "failed">("published");
   const [expandedPosts, setExpandedPosts] = useState<Set<string>>(new Set());
   const [expandedJobHistory, setExpandedJobHistory] = useState<Set<string>>(new Set());
+  const [selectedPeriod, setSelectedPeriod] = useState<PeriodOption>(30);
   const queryClient = useQueryClient();
 
   const toggleExpanded = (postId: string) => {
@@ -183,7 +187,27 @@ export default function AnalyticsPage() {
 
   return (
     <div className="p-6">
-      <h1 className="text-2xl font-bold mb-6">分析</h1>
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-2xl font-bold">分析</h1>
+        {/* 期間セレクター */}
+        <div className="flex gap-2">
+          {([7, 30, 90] as PeriodOption[]).map((period) => (
+            <Button
+              key={period}
+              size="sm"
+              variant={selectedPeriod === period ? "default" : "outline"}
+              onClick={() => setSelectedPeriod(period)}
+            >
+              {period}日
+            </Button>
+          ))}
+        </div>
+      </div>
+
+      {/* サマリーセクション */}
+      <div className="mb-8">
+        <AnalyticsSummary days={selectedPeriod} />
+      </div>
 
       {/* タブ切り替え */}
       <div className="flex gap-2 mb-6">

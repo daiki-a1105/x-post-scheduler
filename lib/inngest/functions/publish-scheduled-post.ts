@@ -208,7 +208,10 @@ export const publishScheduledPost = inngest.createFunction(
           id: account.id,
           refresh_token: account.refresh_token,
         });
-        return { accessToken: newAccessToken };
+        return {
+          accessToken: newAccessToken,
+          providerAccountId: account.providerAccountId,
+        };
       }
 
       if (!account.access_token) {
