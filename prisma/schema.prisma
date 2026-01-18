@@ -1,0 +1,265 @@
+// P0: X投稿スケジューラ - Prisma Schema
+// Next.js 16 + Auth.js v5 + PostgreSQL
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ========================================
+// Auth.js v5 Schema
+// ========================================
+
+model User {
+  id            String    @id @default(cuid())
+  email         String?   @unique
+  emailVerified DateTime? @db.Timestamptz(3)
+  name          String?
+  image         String?
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+
+  accounts      Account[]
+  sessions      Session[]
+  drafts        Draft[]
+  scheduledPosts ScheduledPost[]
+  consent       UserConsent?
+
+  @@map("users")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String  // "oauth"
+  provider          String  // "twitter"
+  providerAccountId String  // X user_id
+
+  // ⚠️ SECURITY: トークンはアプリ層で暗号化してから保存すること
+  // 実装: lib/crypto.ts で encrypt/decrypt 関数を使用
+  refresh_token     String? @db.Text // 暗号化必須
+  access_token      String? @db.Text // 暗号化必須
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text // 暗号化必須
+  session_state     String?
+
+  // X固有情報
+  username          String? // @username
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime @db.Timestamptz(3)
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime @db.Timestamptz(3)
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// ========================================
+// 自動化同意管理（FR-04）
+// ========================================
+
+model UserConsent {
+  id                    String    @id @default(cuid())
+  userId                String    @unique
+
+  // 同意フラグ
+  consentScheduling     Boolean   @default(false) // 予約投稿
+  consentedAt           DateTime? @db.Timestamptz(3)
+  revokedAt             DateTime? @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_consents")
+}
+
+// ========================================
+// 下書き（Draft）
+// ========================================
+
+model Draft {
+  id              String   @id @default(cuid())
+  userId          String
+
+  text            String   @db.Text
+  status          DraftStatus @default(DRAFT)
+  scheduledPostId String?  // SCHEDULED状態の場合の参照先（P1: 外部キー制約追加を検討）
+
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([updatedAt])
+  @@index([scheduledPostId]) // 予約済み下書きの検索
+  @@map("drafts")
+}
+
+enum DraftStatus {
+  DRAFT      // 未予約
+  SCHEDULED  // 予約済み（ScheduledPostへ移行済み）
+  PUBLISHED  // 公開済み
+  CANCELED   // キャンセル
+}
+
+// ========================================
+// 予約投稿（ScheduledPost）
+// ========================================
+
+model ScheduledPost {
+  id                String   @id @default(cuid())
+  userId            String
+
+  // 投稿内容
+  text              String   @db.Text
+
+  // スケジュール（P0: NPTなし、base_scheduled_at = planned_publish_at）
+  // ⚠️ TIMEZONE: 必ずUTCで保存し、アプリ層でTZ変換すること
+  baseScheduledAt   DateTime  @db.Timestamptz(3) // ユーザーが指定した時刻（UI表示用）
+  plannedPublishAt  DateTime  @db.Timestamptz(3) // 実際の実行時刻（P0ではbaseと同じ、P1でNPT適用）
+
+  // 状態
+  status            PostStatus @default(SCHEDULED)
+
+  // 公開結果
+  // ⚠️ publishedTweetIdの一意性: マイグレーションで以下を追加すること
+  // CREATE UNIQUE INDEX scheduled_posts_published_tweet_id_key
+  // ON scheduled_posts(published_tweet_id) WHERE published_tweet_id IS NOT NULL;
+  publishedTweetId  String?
+  publishedAt       DateTime? @db.Timestamptz(3)
+
+  // エラー管理
+  lastErrorCode     String?
+  lastErrorMessage  String?   @db.Text
+  retryCount        Int       @default(0)
+
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  metrics MetricsSnapshot[]
+  jobRuns JobRun[]
+
+  postSentMarker PostSentMarker?
+
+  @@index([userId, status])
+  @@index([status, plannedPublishAt]) // スケジューラクエリの最適化
+  @@index([userId, status, plannedPublishAt]) // ユーザー別一覧の高速化
+  @@map("scheduled_posts")
+}
+
+enum PostStatus {
+  SCHEDULED   // 予約済み（未実行）
+  PUBLISHING  // 実行中
+  PUBLISHED   // 公開成功
+  FAILED      // 公開失敗（恒久エラー）
+  CANCELED    // キャンセル
+}
+
+// ========================================
+// メトリクス収集（Analytics）
+// ========================================
+
+model MetricsSnapshot {
+  id                String   @id @default(cuid())
+  scheduledPostId   String
+  tweetId           String   // X tweet_id
+
+  collectedAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  // P0: public metricsのみ（JSON保存）
+  publicMetrics     Json     // { like_count, retweet_count, reply_count, quote_count }
+
+  // P1: non-public metrics（30日以内制約あり）
+  organicMetrics    Json?    // { impression_count, url_link_clicks, user_profile_clicks }
+
+  scheduledPost ScheduledPost @relation(fields: [scheduledPostId], references: [id], onDelete: Cascade)
+
+  @@index([scheduledPostId])
+  @@index([tweetId])
+  @@index([collectedAt])
+  @@index([scheduledPostId, collectedAt(sort: Desc)]) // 最新メトリクス取得の高速化
+  @@map("metrics_snapshots")
+}
+
+// ========================================
+// 投稿送信マーカー（重複投稿防止）
+// ========================================
+
+model PostSentMarker {
+  id                String   @id @default(cuid())
+  scheduledPostId   String   @unique // 1投稿につき1マーカー
+
+  sentAt            DateTime @default(now()) @db.Timestamptz(3)
+  tweetId           String?  // 成功時のtweet_id
+  status            MarkerStatus @default(IN_PROGRESS) // 処理状態
+
+  scheduledPost ScheduledPost @relation(fields: [scheduledPostId], references: [id], onDelete: Cascade)
+
+  @@map("post_sent_markers")
+}
+
+enum MarkerStatus {
+  IN_PROGRESS // 処理中（ロック中）
+  COMPLETED   // 完了（tweetId確定）
+  FAILED      // 失敗
+}
+
+// ========================================
+// ジョブ実行履歴（Inngest結果記録）
+// ========================================
+
+model JobRun {
+  id                String   @id @default(cuid())
+  scheduledPostId   String
+
+  runAt             DateTime @default(now()) @db.Timestamptz(3)
+  result            JobResult
+  errorMessage      String?  @db.Text
+  errorType         ErrorType?  // エラー分類
+  httpStatus        Int?     // X APIのHTTPステータス
+  retryCount        Int      @default(0)
+
+  scheduledPost ScheduledPost @relation(fields: [scheduledPostId], references: [id], onDelete: Cascade)
+
+  @@index([scheduledPostId])
+  @@index([runAt])
+  @@index([scheduledPostId, runAt(sort: Desc)]) // 最新ジョブ履歴取得の高速化
+  @@map("job_runs")
+}
+
+enum JobResult {
+  SUCCESS    // 成功
+  RETRY      // リトライ中
+  FAILED     // 最終失敗
+}
+
+enum ErrorType {
+  PERMANENT  // 恒久的エラー（リトライ不要）
+  TEMPORARY  // 一時的エラー（リトライ可能）
+}
