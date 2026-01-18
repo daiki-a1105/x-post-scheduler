@@ -14,7 +14,9 @@
       "Bash(node -e \"import\\(''./tests/lib/crypto.test.ts''\\).catch\\(e => console.error\\(e\\)\\)\")",
       "Bash(npm ls:*)",
       "Bash(npx tsc:*)",
-      "Bash(cd:*)"
+      "Bash(cd:*)",
+      "Bash(git commit -m \"$\\(cat <<''EOF''\nfeat: Add monitoring, key rotation, X API client, and test infrastructure\n\nMonitoring & Alerts:\n- Add monitor-alerts Inngest cron job \\(5-min interval\\)\n- Add Slack/Discord webhook notifier\n- Add AlertState model for cooldown management\n- Check failure rate, 429 errors, queue backlog, missed posts\n\nSecurity - Key Rotation:\n- Update crypto.ts with multi-key support \\(v1:keyId:iv:tag:cipher format\\)\n- Add rotate-tokens.ts script for token re-encryption\n- Add key-rotation runbook\n\nX API Client:\n- Add XApiClient with exponential backoff retry\n- Add structured logger with JSON output\n- Improve error classification \\(permanent vs temporary\\)\n\nAPI Endpoints:\n- Add /api/scheduled-posts/[id]/job-runs for job history\n- Add /api/scheduled-posts/[id]/reschedule for rescheduling\n- Add /api/auth/token-status for token health check\n- Add /api/analytics/summary for metrics\n\nTest Infrastructure:\n- Add Vitest with 118 tests \\(7 test files\\)\n- Add tests for API routes, Inngest functions, crypto, logger, X API client\n- Add integration tests for post flow\n\nDocumentation:\n- Add backup-dr runbook \\(PITR, RPO/RTO, DR drills\\)\n- Add CLAUDE.md for AI assistance\n\nCo-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>\nEOF\n\\)\")",
+      "Bash(git add:*)"
     ]
   }
 }

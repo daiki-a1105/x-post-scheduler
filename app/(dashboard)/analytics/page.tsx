@@ -6,7 +6,8 @@ import { format, parseISO, isValid, differenceInHours } from "date-fns";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { RefreshCw, FileText, AlertTriangle, TrendingUp, ChevronDown, ChevronUp } from "lucide-react";
+import { RefreshCw, FileText, AlertTriangle, TrendingUp, ChevronDown, ChevronUp, History } from "lucide-react";
+import { JobRunHistory } from "@/components/job-run-history";
 
 interface PublicMetrics {
   like_count: number;
@@ -79,10 +80,23 @@ function calculateChange(current: number, previous: number | undefined): { diff:
 export default function AnalyticsPage() {
   const [activeTab, setActiveTab] = useState<"published" | "failed">("published");
   const [expandedPosts, setExpandedPosts] = useState<Set<string>>(new Set());
+  const [expandedJobHistory, setExpandedJobHistory] = useState<Set<string>>(new Set());
   const queryClient = useQueryClient();
 
   const toggleExpanded = (postId: string) => {
     setExpandedPosts((prev) => {
+      const next = new Set(prev);
+      if (next.has(postId)) {
+        next.delete(postId);
+      } else {
+        next.add(postId);
+      }
+      return next;
+    });
+  };
+
+  const toggleJobHistory = (postId: string) => {
+    setExpandedJobHistory((prev) => {
       const next = new Set(prev);
       if (next.has(postId)) {
         next.delete(postId);
@@ -353,61 +367,87 @@ export default function AnalyticsPage() {
             </Card>
           ) : (
             <div className="space-y-4">
-              {failedPosts.map((post) => (
-                <Card key={post.id} className="p-4 border-red-200 bg-red-50">
-                  <div className="flex justify-between items-start mb-2">
-                    <p className="text-gray-800 line-clamp-2">{post.text}</p>
-                    <Badge variant="destructive">失敗</Badge>
-                  </div>
+              {failedPosts.map((post) => {
+                const isJobHistoryExpanded = expandedJobHistory.has(post.id);
 
-                  <p className="text-sm text-gray-500">
-                    予約日時: {safeFormatDate(post.plannedPublishAt, "yyyy/MM/dd HH:mm")}
-                  </p>
+                return (
+                  <Card key={post.id} className="p-4 border-red-200 bg-red-50">
+                    <div className="flex justify-between items-start mb-2">
+                      <p className="text-gray-800 line-clamp-2">{post.text}</p>
+                      <Badge variant="destructive">失敗</Badge>
+                    </div>
 
-                  {post.lastErrorMessage && (
-                    <div className="mt-2 p-2 bg-red-100 rounded text-sm text-red-700">
-                      <strong>エラー:</strong> {post.lastErrorMessage}
-                      {post.lastErrorCode && (
-                        <span className="ml-2 text-red-500">({post.lastErrorCode})</span>
+                    <p className="text-sm text-gray-500">
+                      予約日時: {safeFormatDate(post.plannedPublishAt, "yyyy/MM/dd HH:mm")}
+                    </p>
+
+                    {post.lastErrorMessage && (
+                      <div className="mt-2 p-2 bg-red-100 rounded text-sm text-red-700">
+                        <strong>エラー:</strong> {post.lastErrorMessage}
+                        {post.lastErrorCode && (
+                          <span className="ml-2 text-red-500">({post.lastErrorCode})</span>
+                        )}
+                      </div>
+                    )}
+
+                    {post.retryCount > 0 && (
+                      <p className="text-xs text-gray-500 mt-1">
+                        リトライ回数: {post.retryCount}
+                      </p>
+                    )}
+
+                    {/* ジョブ実行履歴 */}
+                    <div className="mt-3">
+                      <button
+                        onClick={() => toggleJobHistory(post.id)}
+                        className="flex items-center gap-1 text-sm text-blue-600 hover:underline"
+                      >
+                        <History className="w-4 h-4" />
+                        ジョブ実行履歴
+                        {isJobHistoryExpanded ? (
+                          <ChevronUp className="w-4 h-4" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      {isJobHistoryExpanded && (
+                        <div className="mt-2 p-3 bg-white rounded-lg border">
+                          <JobRunHistory postId={post.id} />
+                        </div>
                       )}
                     </div>
-                  )}
 
-                  {post.retryCount > 0 && (
-                    <p className="text-xs text-gray-500 mt-1">
-                      リトライ回数: {post.retryCount}
-                    </p>
-                  )}
+                    <div className="flex gap-2 mt-4">
+                      <Button
+                        size="sm"
+                        onClick={() => retryMutation.mutate(post.id)}
+                        disabled={retryMutation.isPending}
+                        className="flex items-center gap-1"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${retryMutation.isPending ? "animate-spin" : ""}`} />
+                        再試行
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => revertMutation.mutate(post.id)}
+                        disabled={revertMutation.isPending}
+                        className="flex items-center gap-1"
+                      >
+                        <FileText className="w-4 h-4" />
+                        下書きに戻す
+                      </Button>
+                    </div>
 
-                  <div className="flex gap-2 mt-4">
-                    <Button
-                      size="sm"
-                      onClick={() => retryMutation.mutate(post.id)}
-                      disabled={retryMutation.isPending}
-                      className="flex items-center gap-1"
-                    >
-                      <RefreshCw className={`w-4 h-4 ${retryMutation.isPending ? "animate-spin" : ""}`} />
-                      再試行
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => revertMutation.mutate(post.id)}
-                      disabled={revertMutation.isPending}
-                      className="flex items-center gap-1"
-                    >
-                      <FileText className="w-4 h-4" />
-                      下書きに戻す
-                    </Button>
-                  </div>
-
-                  {(retryMutation.isError || revertMutation.isError) && (
-                    <p className="text-sm text-red-600 mt-2">
-                      {retryMutation.error?.message || revertMutation.error?.message}
-                    </p>
-                  )}
-                </Card>
-              ))}
+                    {(retryMutation.isError || revertMutation.isError) && (
+                      <p className="text-sm text-red-600 mt-2">
+                        {retryMutation.error?.message || revertMutation.error?.message}
+                      </p>
+                    )}
+                  </Card>
+                );
+              })}
             </div>
           )}
         </>
