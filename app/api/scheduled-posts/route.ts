@@ -60,6 +60,7 @@ export async function GET(req: NextRequest) {
   const limitParam = searchParams.get("limit");
   const startDateParam = searchParams.get("startDate");
   const endDateParam = searchParams.get("endDate");
+  const metricsParam = searchParams.get("metrics");
   const limit = Math.min(
     Math.max(1, parseInt(limitParam ?? String(DEFAULT_LIMIT), 10) || DEFAULT_LIMIT),
     MAX_LIMIT
@@ -90,17 +91,39 @@ export async function GET(req: NextRequest) {
     const [cursorPublishAt, cursorId] = cursor.split("_");
     if (cursorPublishAt && cursorId) {
       const cursorDate = new Date(cursorPublishAt);
-      cursorFilter = {
-        OR: [
-          { plannedPublishAt: { gt: cursorDate } },
-          {
-            plannedPublishAt: cursorDate,
-            id: { gt: cursorId },
-          },
-        ],
-      };
+      if (!isNaN(cursorDate.getTime())) {
+        cursorFilter = {
+          OR: [
+            { plannedPublishAt: { gt: cursorDate } },
+            {
+              plannedPublishAt: cursorDate,
+              id: { gt: cursorId },
+            },
+          ],
+        };
+      }
     }
   }
+
+  const metricsSelect =
+    metricsParam === "all"
+      ? {
+          orderBy: { collectedAt: "asc" as const },
+          select: {
+            id: true,
+            collectedAt: true,
+            publicMetrics: true,
+          },
+        }
+      : {
+          orderBy: { collectedAt: "desc" as const },
+          take: 1,
+          select: {
+            id: true,
+            collectedAt: true,
+            publicMetrics: true,
+          },
+        };
 
   const scheduledPosts = await prisma.scheduledPost.findMany({
     where: {
@@ -116,16 +139,7 @@ export async function GET(req: NextRequest) {
     },
     select: {
       ...scheduledPostSelect,
-      // パフォーマンス最適化: 最新のメトリクスのみ取得
-      metrics: {
-        orderBy: { collectedAt: "desc" },
-        take: 1,
-        select: {
-          id: true,
-          collectedAt: true,
-          publicMetrics: true,
-        },
-      },
+      metrics: metricsSelect,
     },
     orderBy: [{ plannedPublishAt: "asc" }, { id: "asc" }],
     take: limit + 1,
@@ -146,7 +160,7 @@ export async function GET(req: NextRequest) {
 }
 
 // 予約投稿作成
-export async function POST(req: NextRequest) {
+export async function POST(req: Request) {
   // CSRF/Origin検証
   const csrfError = validateOrigin(req);
   if (csrfError) return csrfError;

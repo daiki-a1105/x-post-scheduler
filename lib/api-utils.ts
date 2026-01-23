@@ -1,17 +1,17 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 
 /**
  * CSRF/Origin検証ヘルパー
  * 変更系API（POST/PUT/PATCH/DELETE）で使用
  */
-export function validateOrigin(req: NextRequest): NextResponse | null {
+export function validateOrigin(req: Request): NextResponse | null {
   // GETリクエストは検証不要
   if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
     return null;
   }
 
   const origin = req.headers.get("origin");
-  const host = req.headers.get("host");
+  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
 
   // 開発環境ではlocalhostを許可
   if (process.env.NODE_ENV === "development") {

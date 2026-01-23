@@ -35,15 +35,17 @@ export async function GET(req: NextRequest) {
     const [cursorUpdatedAt, cursorId] = cursor.split("_");
     if (cursorUpdatedAt && cursorId) {
       const cursorDate = new Date(cursorUpdatedAt);
-      cursorFilter = {
-        OR: [
-          { updatedAt: { lt: cursorDate } },
-          {
-            updatedAt: cursorDate,
-            id: { lt: cursorId },
-          },
-        ],
-      };
+      if (!isNaN(cursorDate.getTime())) {
+        cursorFilter = {
+          OR: [
+            { updatedAt: { lt: cursorDate } },
+            {
+              updatedAt: cursorDate,
+              id: { lt: cursorId },
+            },
+          ],
+        };
+      }
     }
   }
 
@@ -80,7 +82,7 @@ export async function GET(req: NextRequest) {
 }
 
 // 新規下書き作成
-export async function POST(req: NextRequest) {
+export async function POST(req: Request) {
   // CSRF/Origin検証
   const csrfError = validateOrigin(req);
   if (csrfError) return csrfError;

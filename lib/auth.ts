@@ -26,6 +26,16 @@ function validateEnvVars() {
   }
 }
 
+// 本番環境では起動時に必須環境変数を検証
+// ビルドフェーズ（NEXT_PHASE）とプレビュー環境は除外
+const isRuntimeProduction =
+  process.env.NODE_ENV === "production" &&
+  process.env.VERCEL_ENV !== "preview" &&
+  !process.env.NEXT_PHASE; // ビルド中はNEXT_PHASEが設定される
+if (isRuntimeProduction) {
+  validateEnvVars();
+}
+
 // トークンレスポンスのスキーマ検証
 const tokenResponseSchema = z.object({
   access_token: z.string(),

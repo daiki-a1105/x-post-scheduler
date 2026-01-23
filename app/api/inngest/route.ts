@@ -2,17 +2,19 @@ import { serve } from "inngest/next";
 import { inngest } from "@/lib/inngest/client";
 import { publishScheduledPost, collectPostMetrics, monitorAlerts } from "@/lib/inngest/functions";
 
-// 本番環境でINNGEST_SIGNING_KEYが未設定の場合は警告
-// ビルド時はスキップ、ランタイムでのみ警告を出す
+// 本番環境では署名検証を必須化（未設定なら起動を失敗させる）
+// ビルドフェーズ（NEXT_PHASE）とプレビュー環境は除外
+const isRuntimeProduction =
+  process.env.NODE_ENV === "production" &&
+  process.env.VERCEL_ENV !== "preview" &&
+  !process.env.NEXT_PHASE; // ビルド中はNEXT_PHASEが設定される
 if (
   typeof window === "undefined" &&
-  process.env.NODE_ENV === "production" &&
-  !process.env.INNGEST_SIGNING_KEY &&
-  !process.env.VERCEL_ENV // Vercelビルド中はスキップ
+  isRuntimeProduction &&
+  !process.env.INNGEST_SIGNING_KEY
 ) {
-  console.warn(
-    "⚠️  INNGEST_SIGNING_KEY is not set in production. " +
-    "Set this environment variable to enable request signature verification."
+  throw new Error(
+    "INNGEST_SIGNING_KEY is required in production to verify request signatures."
   );
 }
 

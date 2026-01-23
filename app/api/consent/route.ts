@@ -1,5 +1,6 @@
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { validateOrigin } from "@/lib/api-utils";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -16,6 +17,10 @@ const consentSelect = {
 } as const;
 
 export async function POST(req: Request) {
+  // CSRF/Origin検証
+  const csrfError = validateOrigin(req);
+  if (csrfError) return csrfError;
+
   const session = await auth();
 
   if (!session?.user?.id) {

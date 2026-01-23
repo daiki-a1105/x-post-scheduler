@@ -115,7 +115,7 @@ export default function AnalyticsPage() {
   const { data: publishedData, isLoading: publishedLoading } = useQuery<ScheduledPostsResponse>({
     queryKey: ["posts", "PUBLISHED"],
     queryFn: async ({ signal }) => {
-      const response = await fetch("/api/scheduled-posts?status=PUBLISHED", { signal });
+      const response = await fetch("/api/scheduled-posts?status=PUBLISHED&metrics=all", { signal });
       if (!response.ok) throw new Error("投稿の取得に失敗しました");
       return response.json();
     },

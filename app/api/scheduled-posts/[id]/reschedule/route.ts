@@ -2,6 +2,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { PrismaTransactionClient } from "@/lib/prisma";
 import { inngest } from "@/lib/inngest/client";
+import { validateOrigin } from "@/lib/api-utils";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -29,6 +30,10 @@ export async function PATCH(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  // CSRF/Origin検証
+  const csrfError = validateOrigin(req);
+  if (csrfError) return csrfError;
+
   const session = await auth();
   const { id } = await params;
 

@@ -42,12 +42,13 @@ describe("GET /api/drafts", () => {
   });
 
   it("ページネーションが正しく動作する", async () => {
+    const fixedDate = new Date("2024-01-01T00:00:00.000Z");
     const mockDrafts = Array.from({ length: 51 }, (_, i) => ({
       id: `draft-${i}`,
       text: `テスト${i}`,
       status: "DRAFT",
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      createdAt: fixedDate,
+      updatedAt: fixedDate,
     }));
 
     vi.mocked(auth).mockResolvedValue({
@@ -63,7 +64,7 @@ describe("GET /api/drafts", () => {
     const json = await res.json();
     expect(json.items).toHaveLength(50);
     expect(json.hasNextPage).toBe(true);
-    expect(json.nextCursor).toBe("draft-49");
+    expect(json.nextCursor).toBe(`${fixedDate.toISOString()}_draft-49`);
   });
 });
 
