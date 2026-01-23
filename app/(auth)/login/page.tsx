@@ -20,7 +20,7 @@ export default function LoginPage() {
 
           <Button
             className="w-full"
-            onClick={() => signIn("twitter", { callbackUrl: "/setup" })}
+            onClick={() => signIn("twitter", { callbackUrl: "/calendar" })}
           >
             Xアカウントでログイン
           </Button>

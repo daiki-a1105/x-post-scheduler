@@ -134,6 +134,20 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
     },
   },
   events: {
+    async signIn({ user }) {
+      // ログイン時に自動で同意を作成（存在しない場合のみ）
+      if (user.id) {
+        await prisma.userConsent.upsert({
+          where: { userId: user.id },
+          create: {
+            userId: user.id,
+            consentScheduling: true,
+            consentedAt: new Date(),
+          },
+          update: {},
+        });
+      }
+    },
     async linkAccount({ account, profile }) {
       // X固有情報（username）のみ更新（トークンはadapter.linkAccountで暗号化済み）
       const username = (profile as { data?: { username?: string } })?.data?.username;
