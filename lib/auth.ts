@@ -134,33 +134,47 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
     },
   },
   events: {
-    async signIn({ user }) {
-      // ログイン時に自動で同意を作成（存在しない場合のみ）
-      if (user.id) {
-        await prisma.userConsent.upsert({
-          where: { userId: user.id },
-          create: {
+    async signIn({ user, isNewUser }) {
+      // 新規ユーザーのみ同意を作成（ログインごとの不要なDB更新を回避）
+      if (user.id && isNewUser) {
+        try {
+          await prisma.userConsent.create({
+            data: {
+              userId: user.id,
+              consentScheduling: true,
+              consentedAt: new Date(),
+            },
+          });
+        } catch (error) {
+          // 同意作成失敗はログイン自体をブロックしない
+          logger.error("Failed to create user consent", {
             userId: user.id,
-            consentScheduling: true,
-            consentedAt: new Date(),
-          },
-          update: {},
-        });
+            error: error instanceof Error ? error.message : "Unknown error",
+          });
+        }
       }
     },
     async linkAccount({ account, profile }) {
       // X固有情報（username）のみ更新（トークンはadapter.linkAccountで暗号化済み）
       const username = (profile as { data?: { username?: string } })?.data?.username;
       if (username) {
-        await prisma.account.update({
-          where: {
-            provider_providerAccountId: {
-              provider: account.provider,
-              providerAccountId: account.providerAccountId,
+        try {
+          await prisma.account.update({
+            where: {
+              provider_providerAccountId: {
+                provider: account.provider,
+                providerAccountId: account.providerAccountId,
+              },
             },
-          },
-          data: { username },
-        });
+            data: { username },
+          });
+        } catch (error) {
+          // username更新失敗はアカウント連携自体をブロックしない
+          logger.error("Failed to update account username", {
+            provider: account.provider,
+            error: error instanceof Error ? error.message : "Unknown error",
+          });
+        }
       }
     },
   },
