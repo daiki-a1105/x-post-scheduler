@@ -23,8 +23,17 @@ export default function SetupPage() {
       });
 
       if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.message || "同意の保存に失敗しました");
+        const text = await response.text();
+        let errorMessage = "同意の保存に失敗しました";
+        if (text) {
+          try {
+            const errorData = JSON.parse(text);
+            errorMessage = errorData.message || errorData.error || errorMessage;
+          } catch {
+            errorMessage = text || errorMessage;
+          }
+        }
+        throw new Error(errorMessage);
       }
 
       router.push("/calendar");
