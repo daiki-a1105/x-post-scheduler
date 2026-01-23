@@ -14,8 +14,14 @@ interface Draft {
   updatedAt: string;
 }
 
+interface DraftsResponse {
+  items: Draft[];
+  nextCursor: string | null;
+  hasNextPage: boolean;
+}
+
 export default function DraftsPage() {
-  const { data: drafts, isLoading, error } = useQuery<Draft[]>({
+  const { data, isLoading, error } = useQuery<DraftsResponse>({
     queryKey: ["drafts"],
     queryFn: async () => {
       const response = await fetch("/api/drafts");
@@ -23,6 +29,8 @@ export default function DraftsPage() {
       return response.json();
     },
   });
+
+  const drafts = data?.items;
 
   if (isLoading) {
     return <div className="p-6">読み込み中...</div>;

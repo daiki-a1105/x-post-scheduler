@@ -1,5 +1,6 @@
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { validateOrigin } from "@/lib/api-utils";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -27,10 +28,30 @@ export async function GET(req: NextRequest) {
     MAX_LIMIT
   );
 
+  // カーソルベースのページネーション（updatedAt + id の複合ソート）
+  // cursorは "updatedAt_id" 形式で渡される想定
+  let cursorFilter = {};
+  if (cursor) {
+    const [cursorUpdatedAt, cursorId] = cursor.split("_");
+    if (cursorUpdatedAt && cursorId) {
+      const cursorDate = new Date(cursorUpdatedAt);
+      cursorFilter = {
+        OR: [
+          { updatedAt: { lt: cursorDate } },
+          {
+            updatedAt: cursorDate,
+            id: { lt: cursorId },
+          },
+        ],
+      };
+    }
+  }
+
   const drafts = await prisma.draft.findMany({
     where: {
       userId: session.user.id,
       status: "DRAFT",
+      ...cursorFilter,
     },
     select: {
       id: true,
@@ -39,18 +60,17 @@ export async function GET(req: NextRequest) {
       createdAt: true,
       updatedAt: true,
     },
-    orderBy: { updatedAt: "desc" },
+    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     take: limit + 1, // 次ページ判定用に1件多く取得
-    ...(cursor && {
-      cursor: { id: cursor },
-      skip: 1, // カーソル自体をスキップ
-    }),
   });
 
   // 次ページ有無の判定
   const hasNextPage = drafts.length > limit;
   const items = hasNextPage ? drafts.slice(0, limit) : drafts;
-  const nextCursor = hasNextPage ? items[items.length - 1]?.id : null;
+  const lastItem = items[items.length - 1];
+  const nextCursor = hasNextPage && lastItem
+    ? `${lastItem.updatedAt.toISOString()}_${lastItem.id}`
+    : null;
 
   return NextResponse.json({
     items,
@@ -60,7 +80,11 @@ export async function GET(req: NextRequest) {
 }
 
 // 新規下書き作成
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  // CSRF/Origin検証
+  const csrfError = validateOrigin(req);
+  if (csrfError) return csrfError;
+
   const session = await auth();
 
   if (!session?.user?.id) {
@@ -89,11 +113,19 @@ export async function POST(req: Request) {
 
   const { text } = validation.data;
 
+  // 返却フィールドを限定（内部情報を含めない）
   const draft = await prisma.draft.create({
     data: {
       userId: session.user.id,
       text,
-      status: "DRAFT", // 明示的に指定
+      status: "DRAFT",
+    },
+    select: {
+      id: true,
+      text: true,
+      status: true,
+      createdAt: true,
+      updatedAt: true,
     },
   });
 

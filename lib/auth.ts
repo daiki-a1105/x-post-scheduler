@@ -17,6 +17,13 @@ function validateEnvVars() {
       throw new Error(`Missing required environment variable: ${envVar}`);
     }
   }
+  // 本番環境でのセキュリティ必須チェック
+  if (process.env.NODE_ENV === "production" && !process.env.AUTH_SECRET) {
+    throw new Error(
+      "AUTH_SECRET is required in production. " +
+      "Generate with: openssl rand -base64 32"
+    );
+  }
 }
 
 // トークンレスポンスのスキーマ検証

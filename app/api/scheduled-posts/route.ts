@@ -1,6 +1,7 @@
 import { auth } from "@/lib/auth";
 import { prisma, type PrismaTransactionClient } from "@/lib/prisma";
 import { inngest } from "@/lib/inngest/client";
+import { validateOrigin } from "@/lib/api-utils";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -82,6 +83,25 @@ export async function GET(req: NextRequest) {
     validEndDate.setHours(23, 59, 59, 999);
   }
 
+  // カーソルベースのページネーション（plannedPublishAt + id の複合ソート）
+  // cursorは "plannedPublishAt_id" 形式
+  let cursorFilter = {};
+  if (cursor) {
+    const [cursorPublishAt, cursorId] = cursor.split("_");
+    if (cursorPublishAt && cursorId) {
+      const cursorDate = new Date(cursorPublishAt);
+      cursorFilter = {
+        OR: [
+          { plannedPublishAt: { gt: cursorDate } },
+          {
+            plannedPublishAt: cursorDate,
+            id: { gt: cursorId },
+          },
+        ],
+      };
+    }
+  }
+
   const scheduledPosts = await prisma.scheduledPost.findMany({
     where: {
       userId: session.user.id,
@@ -92,11 +112,14 @@ export async function GET(req: NextRequest) {
           ...(validEndDate ? { lte: validEndDate } : {}),
         },
       } : {}),
+      ...cursorFilter,
     },
     select: {
       ...scheduledPostSelect,
+      // パフォーマンス最適化: 最新のメトリクスのみ取得
       metrics: {
-        orderBy: { collectedAt: "asc" },
+        orderBy: { collectedAt: "desc" },
+        take: 1,
         select: {
           id: true,
           collectedAt: true,
@@ -104,17 +127,16 @@ export async function GET(req: NextRequest) {
         },
       },
     },
-    orderBy: { plannedPublishAt: "asc" },
+    orderBy: [{ plannedPublishAt: "asc" }, { id: "asc" }],
     take: limit + 1,
-    ...(cursor && {
-      cursor: { id: cursor },
-      skip: 1,
-    }),
   });
 
   const hasNextPage = scheduledPosts.length > limit;
   const items = hasNextPage ? scheduledPosts.slice(0, limit) : scheduledPosts;
-  const nextCursor = hasNextPage ? items[items.length - 1]?.id : null;
+  const lastItem = items[items.length - 1];
+  const nextCursor = hasNextPage && lastItem
+    ? `${lastItem.plannedPublishAt.toISOString()}_${lastItem.id}`
+    : null;
 
   return NextResponse.json({
     items,
@@ -124,7 +146,11 @@ export async function GET(req: NextRequest) {
 }
 
 // 予約投稿作成
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  // CSRF/Origin検証
+  const csrfError = validateOrigin(req);
+  if (csrfError) return csrfError;
+
   const session = await auth();
 
   if (!session?.user?.id) {
@@ -231,11 +257,24 @@ export async function POST(req: Request) {
       });
     } catch (error) {
       console.error("Failed to send Inngest event:", error);
-      // イベント送信失敗時はステータスを更新（手動リトライ or cron再送の対象に）
-      await prisma.scheduledPost.update({
-        where: { id: scheduledPost.id },
-        data: { status: "FAILED" },
-      });
+      // イベント送信失敗時は状態を一貫して更新
+      // ScheduledPostをFAILEDに、DraftをDRAFTに戻す
+      await prisma.$transaction([
+        prisma.scheduledPost.update({
+          where: { id: scheduledPost.id },
+          data: {
+            status: "FAILED",
+            lastErrorMessage: "Failed to queue job for execution",
+          },
+        }),
+        prisma.draft.updateMany({
+          where: { scheduledPostId: scheduledPost.id },
+          data: {
+            status: "DRAFT",
+            scheduledPostId: null,
+          },
+        }),
+      ]);
       return NextResponse.json(
         { error: "Failed to schedule post. Please try again." },
         { status: 500 }

@@ -18,34 +18,49 @@ export async function GET(req: NextRequest) {
   const sinceDate = new Date();
   sinceDate.setDate(sinceDate.getDate() - days);
 
-  // 投稿数の集計
-  const postCounts = await prisma.scheduledPost.groupBy({
-    by: ["status"],
-    where: {
-      userId: session.user.id,
-      createdAt: { gte: sinceDate },
-    },
-    _count: true,
-  });
+  const sevenDaysAgo = new Date();
+  sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
-  // 公開済み投稿の総メトリクス（最新のスナップショットのみ）
-  const publishedPosts = await prisma.scheduledPost.findMany({
-    where: {
-      userId: session.user.id,
-      status: "PUBLISHED",
-      publishedAt: { gte: sinceDate },
-    },
-    select: {
-      id: true,
-      metrics: {
-        orderBy: { collectedAt: "desc" },
-        take: 1,
-        select: {
-          publicMetrics: true,
+  // 3つのクエリを並列実行（パフォーマンス最適化）
+  const [postCounts, publishedPosts, dailyPosts] = await Promise.all([
+    // 投稿数の集計
+    prisma.scheduledPost.groupBy({
+      by: ["status"],
+      where: {
+        userId: session.user.id,
+        createdAt: { gte: sinceDate },
+      },
+      _count: true,
+    }),
+    // 公開済み投稿の総メトリクス（最新のスナップショットのみ）
+    prisma.scheduledPost.findMany({
+      where: {
+        userId: session.user.id,
+        status: "PUBLISHED",
+        publishedAt: { gte: sinceDate },
+      },
+      select: {
+        id: true,
+        metrics: {
+          orderBy: { collectedAt: "desc" },
+          take: 1,
+          select: {
+            publicMetrics: true,
+          },
         },
       },
-    },
-  });
+    }),
+    // 日別投稿数（過去7日間）
+    prisma.$queryRaw<Array<{ date: Date; count: bigint }>>`
+      SELECT DATE("publishedAt") as date, COUNT(*) as count
+      FROM "scheduled_posts"
+      WHERE "userId" = ${session.user.id}
+        AND "status" = 'PUBLISHED'
+        AND "publishedAt" >= ${sevenDaysAgo}
+      GROUP BY DATE("publishedAt")
+      ORDER BY date DESC
+    `,
+  ]);
 
   // メトリクス合計を計算
   let totalLikes = 0;
@@ -70,20 +85,6 @@ export async function GET(req: NextRequest) {
       totalQuotes += metrics.quote_count ?? 0;
     }
   }
-
-  // 日別投稿数を取得（過去7日間）
-  const sevenDaysAgo = new Date();
-  sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-
-  const dailyPosts = await prisma.$queryRaw<Array<{ date: Date; count: bigint }>>`
-    SELECT DATE("publishedAt") as date, COUNT(*) as count
-    FROM "scheduled_posts"
-    WHERE "userId" = ${session.user.id}
-      AND "status" = 'PUBLISHED'
-      AND "publishedAt" >= ${sevenDaysAgo}
-    GROUP BY DATE("publishedAt")
-    ORDER BY date DESC
-  `;
 
   return NextResponse.json({
     period: {
