@@ -13,8 +13,6 @@ const consentSelect = {
   consentScheduling: true,
   consentedAt: true,
   revokedAt: true,
-  createdAt: true,
-  updatedAt: true,
 } as const;
 
 export async function POST(req: Request) {
